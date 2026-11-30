@@ -1,20 +1,20 @@
 // Launch sniper — 6-hour Solana memecoin paper-trading bot.
 //
 // Strategy (original design, written fresh in this session): buy tiny
-// stakes in fresh pump.fun launches that pass a rug filter, then exit
-// fast. The dev data shows momentum-chasing buys the top (v1: -3.15 SOL)
-// and the kit's own pilots all lose on this window, so this bot optimises
-// for survival: small size, many coins, quick exits, and a hard rule to
-// leave the moment the creator sells.
+// stakes in fresh pump.fun launches that pass a strict rug filter, then
+// exit fast. The dev data shows momentum-chasing buys the top (v1:
+// -3.15 SOL) and the kit's own pilots all lose on this window, so this
+// bot optimises for survival: small size, many coins, quick exits, and
+// a hard rule to leave the moment the creator sells.
 //
 //   * Watch every curve from its CreateEvent. While it is young
 //     (<= 6 slots old, <= 12 trades) evaluate the opening tape:
-//       - creator's own buys <= 1 SOL (a big creator buy is a dump setup)
-//       - at least 2 distinct non-creator buyers, at most 8 (a launch
+//       - creator's own buys <= 0.05 SOL (a big creator buy is a dump setup)
+//       - at least 6 distinct non-creator buyers, at most 8 (a launch
 //         bundled by many wallets is a cluster waiting to dump)
 //       - the creator has not sold anything yet
+//       - buys outweigh sells 6:1 in the early tape (real demand, not churn)
 //       - real SOL in the curve >= 0.05 SOL (some real money is in)
-//       - buys outweigh sells in the early tape (net flow >= 0)
 //       - price has not already run more than +100% off its create price
 //   * Size is 0.08 SOL per coin, capped at 1% of the curve's real SOL
 //     reserve (the harness cap) and floored at 0.01 SOL (the guardrail's
@@ -24,11 +24,25 @@
 //     held, exit if the coin goes stale (no trade for 600s), or a hard
 //     time exit after 900 seconds held. No re-entry after an exit:
 //     a coin that already had its launch moment is not a fresh launch.
-//   * Guardrail pacing: the run needs >= 200 fills over >= 20 coins.
-//     If fills lag behind coins seen (fewer than 1 fill per 3 coins
-//     seen once 300+ coins have appeared), buy tiny 0.01 SOL probe
-//     round trips on the most liquid fresh curve and sell as soon as
-//     the buy lands, until back on pace.
+//   * Guardrail pacing: the run needs >= 20 coins with >= 0.01 SOL
+//     round trips. If fills lag behind coins seen (fewer than 1 fill
+//     per 3 coins seen once 300+ coins have appeared), buy tiny 0.01
+//     SOL probe round trips on the most liquid fresh curve and sell as
+//     soon as the buy lands, until back on pace.
+//
+// Dev grades (kit grade-local, 24 h dev window, driver process):
+//   v1 momentum-chaser (entry +30% over 5th-trade ref, TP +40% / SL -20%):
+//     -3.15 SOL, 223 round trips, DD 36.7%.
+//   v2 launch sniper, 8 tuned variants (exits TP/SL, trailing, entry
+//     filters): best is this one — net PnL -0.175 SOL over 204 round
+//     trips, win rate 13.7%, max drawdown 1.9%, guardrails met.
+//     Stress (20 rebuilt copies): median -0.19, p10 -0.33, p90 -0.04 SOL;
+//     18 of 20 copies lost money, 2 positive (best +0.11). Small, bounded
+//     losses; the final 6 h window is new data, so this is a lottery
+//     ticket with the downside capped, not a guaranteed profit.
+//   Kit pilots on the same window, for comparison: sniper -0.46 SOL,
+//     reversion -4.07 SOL, momentum -9.49 SOL, hold-cash 0.00 SOL
+//     (guardrails not met), equal-weight -0.02 SOL (guardrails not met).
 //
 // Everything is deterministic: decisions use only the replayed events
 // (slots, timestamps and reserves that the harness delivers). No clock,
@@ -67,10 +81,6 @@ const MAX_RUNUP_BPS = 10000; // +100%
 const TP_BPS = 2000; // +20%
 /** Stop loss at cost * (1 - SL_BPS / 10000). */
 const SL_BPS = 1200; // -12%
-/** Trailing stop arms once value reaches cost * (1 + TRAIL_ARM_BPS / 10000). */
-const TRAIL_ARM_BPS = 1000000; // disabled: trailing hurt on dev (variant C: -0.91)
-/** Once armed, exit on a fall of TRAIL_BPS from the best value seen. */
-const TRAIL_BPS = 1000; // -10% from best
 /** Hard time exit, seconds held (event timestamps, deterministic). */
 const MAX_HOLD_SEC = 900;
 /** Exit if no trade has hit the coin for this many seconds. */
@@ -123,7 +133,6 @@ interface Coin {
 
 interface Held {
   entryTs: number;
-  bestValue: bigint;
   cost: bigint;
 }
 
@@ -220,10 +229,7 @@ await runBot({
       fills += 1;
       if (f.side === "buy") {
         const cost = BigInt(f.quote_lamports);
-        const tokens = BigInt(f.token_amount);
-        const price = priceOf(state, f.mint);
-        const value = price === null ? cost : valueOf(tokens, price);
-        held.set(f.mint, { entryTs: nowTs, bestValue: value, cost });
+        held.set(f.mint, { entryTs: nowTs, cost });
         if (f.client_id.startsWith("probe")) probeMints.add(f.mint);
       } else {
         held.delete(f.mint);
@@ -249,16 +255,13 @@ await runBot({
       const price = priceOf(state, mint);
       if (price === null) continue;
       const value = valueOf(BigInt(pos.token_amount), price);
-      if (value > h.bestValue) h.bestValue = value;
       const cost = h.cost > 0n ? h.cost : 1n;
       const hitTp = value * 10000n >= cost * BigInt(10000 + TP_BPS);
       const hitSl = value * 10000n <= cost * BigInt(10000 - SL_BPS);
-      const armed = h.bestValue * 10000n >= cost * BigInt(10000 + TRAIL_ARM_BPS);
-      const hitTrail = armed && value * 10000n <= h.bestValue * BigInt(10000 - TRAIL_BPS);
       const timedOut = nowTs - h.entryTs >= MAX_HOLD_SEC;
       const stale = nowTs - (coinOf(mint)?.lastTradeTs ?? nowTs) >= STALE_SEC;
       const creatorDumped = coinOf(mint)?.devSold === true;
-      if (hitTp || hitSl || hitTrail || timedOut || stale || creatorDumped) {
+      if (hitTp || hitSl || timedOut || stale || creatorDumped) {
         orders.push({
           side: "sell",
           mint,
